@@ -35,7 +35,7 @@ def process_excel(file):
         processed_blocks = 0
 
         while True:  # Loop through blocks
-            block_start_row = 1 + (block_num * 62)
+            block_start_row = 1 + (block_num * 63)
             if block_start_row > max_row:
                 break
 
@@ -64,7 +64,7 @@ def process_excel(file):
             except Exception:
                 block_date = None
 
-            for relative_row in range(8, 15):  # 8 to 14 inclusive
+            for relative_row in range(8, 16):  # 8 to 14 inclusive
                 absolute_row = block_start_row + relative_row - 1
                 if absolute_row > max_row:
                     break
@@ -136,12 +136,12 @@ def process_excel(file):
         df_extracted[col] = df_extracted[col].astype(str)
 
     target_map = {
-        'HD-20': 15600, 'HD-16': 17499, 'HD-14': 19440,
+        'HD-20': 15600, 'HD-16': 17499,'HD-16 B': 17499, 'HD-14': 19440,
         'HD-13': 21027, 'HD-12': 22032, 'HD-09': 32076,
         'HD-08': 32076
     }
     rs100_target_map = {
-        'HD-20': 23600, 'HD-16': 23000, 'HD-14': 30000,
+        'HD-20': 23600, 'HD-16': 23000,'HD-16 B': 23000,'HD-14': 30000,
         'HD-13': 30000, 'HD-12': 33000, 'HD-09': 45000,
         'HD-08': 45000
     }
