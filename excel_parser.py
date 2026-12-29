@@ -14,7 +14,11 @@ HD_MACHINES = ["HD-20", "HD-16", "HD-15", "HD-14", "HD-13", "HD-12", "HD-09", "H
 # Names that should be counted under another name (spelling in the sheet -> name you want).
 # "CP" is the short form of Chandra Prakash. Add more lines here if you spot others in the
 # Name_Mapping sheet.
-HD_ALIASES = {"cp": "Chandra Prakash"}
+HD_ALIASES = {
+    "cp": "Chandra Prakash",
+    "padam chadnd": "Padam Jain",     # same person, different spelling
+    "padam chand": "Padam Jain",
+}
 
 TARGET_MAP = {
     'HD-20': 15600, 'HD-16': 17499, 'HD-15': 17499,
