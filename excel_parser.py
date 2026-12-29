@@ -5,7 +5,7 @@ from io import BytesIO
 import numpy as np
 import pandas as pd
 
-from extractor_core import (SKIP_SUNDAYS, analyse_operators, clean_name_for, extract_rows, month_of,
+from extractor_core import (ALL_MONTHS, SKIP_SUNDAYS, analyse_operators, clean_name_for, extract_rows, month_of,
                             scan_months, write_analysis_sheets)
 
 # machines in the order they appear in the sheet
@@ -51,6 +51,36 @@ CAPACITY_MAP = {
 }
 
 
+# Extra ranking factors for the heading machines (the weights can be edited in the Excel sheet).
+HD_EXTRA_WEIGHTS = {"att": 15, "wt": 20, "roll": 10, "multi": 10, "dn": 10, "rs": 15, "util": 12, "size": 8}
+
+
+def build_hd_extra(work, month_info):
+    """Rs 100 bonus, machine utilisation and number of roller sizes per operator, per month and for all months."""
+    w = work[work["Operator_Type"] == "Single"].copy()
+    w = w[(w["_w"] != 0) | (w["_q"] != 0)]
+    w["Month"] = w["Date"].map(month_of)
+    w = w[w["Month"] != ""]
+    qty = pd.to_numeric(w["Quantity"], errors="coerce").fillna(0)
+    share = w["Operator_Count"].clip(lower=1)
+    w["Rs100_Shifts"] = (qty > w["Machine"].map(RS100_TARGET_MAP)).astype(int)
+    w["Rs100_Amount"] = w["Rs100_Shifts"] * 100 / share
+    w["Util"] = qty / (w["Machine"].map(CAPACITY_MAP) / 2) * 100
+    w["Size"] = w["RollerSize_Clean"].where(w["RollerSize_Clean"] != "(blank)")
+
+    def summarise(g):
+        return pd.Series({"Rs100_Shifts": int(g["Rs100_Shifts"].sum()), "Rs100_Amount": round(g["Rs100_Amount"].sum(), 2),
+                          "Util_Sum": round(g["Util"].sum(), 2), "Util_Shifts": len(g), "Roller_Sizes": g["Size"].nunique()})
+
+    per_month = w.groupby(["Month", "Operator_Clean"]).apply(summarise).reset_index()
+    overall = w.groupby("Operator_Clean").apply(summarise).reset_index()
+    overall.insert(0, "Month", ALL_MONTHS)
+    out = pd.concat([overall, per_month], ignore_index=True).rename(columns={"Operator_Clean": "Operator"})
+    for c in ("Rs100_Shifts", "Util_Shifts", "Roller_Sizes"):
+        out[c] = out[c].astype(int)
+    return out.sort_values(["Month", "Operator"], key=lambda c: c.str.lower()).reset_index(drop=True)
+
+
 def process_excel(file, months=None):
     """months = optional list such as ['2026-10', '2026-11'] to report only those months."""
     # ==========================
@@ -65,6 +95,8 @@ def process_excel(file, months=None):
     # ==========================
     analysis = analyse_operators(df, HD_MACHINES, aliases=HD_ALIASES)
     df['Operator_Clean'] = df['Operator'].map(lambda n: clean_name_for(analysis, n))
+    analysis["extra"] = build_hd_extra(analysis["work"], analysis["month_info"])
+    analysis["extra_weights"] = HD_EXTRA_WEIGHTS
 
     # ==========================
     # TARGETS
