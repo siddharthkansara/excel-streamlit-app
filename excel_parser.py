@@ -1,170 +1,91 @@
-import numpy as np
-import pandas as pd
-import openpyxl
-from datetime import datetime
+"""Heading machines (HD-20 .. HD-08) - extraction, targets / utilisation, and operator analysis.
+The extraction and the operator analysis live in extractor_core.py (shared with the grinding extractor)."""
 from io import BytesIO
 
-def split_operators(op_value):
-    if op_value is None:
-        return ["NO NAME"]
-    return [o.strip() for o in str(op_value).replace("+", ",").split(",") if o.strip()]
+import numpy as np
+import pandas as pd
 
-def is_date_cell(value):
-    return isinstance(value, datetime) or (
-        isinstance(value, str) and value.strip().upper().startswith("DATE")
-    )
+from extractor_core import (SKIP_SUNDAYS, analyse_operators, clean_name_for, extract_rows,
+                            write_analysis_sheets)
 
-def extract_date(value):
-    try:
-        if isinstance(value, datetime):
-            return value.date()
-        return datetime.strptime(value.split(":")[-1].strip(), "%d.%m.%Y").date()
-    except:
-        return None
+# machines in the order they appear in the sheet
+HD_MACHINES = ["HD-20", "HD-16", "HD-15", "HD-14", "HD-13", "HD-12", "HD-09", "HD-08"]
+
+# Names that should be counted under another name (spelling in the sheet -> name you want).
+# "CP" is the short form of Chandra Prakash. Add more lines here if you spot others in the
+# Name_Mapping sheet.
+HD_ALIASES = {"cp": "Chandra Prakash"}
+
+TARGET_MAP = {
+    'HD-20': 15600, 'HD-16': 17499, 'HD-15': 17499,
+    'HD-14': 19440, 'HD-13': 21027, 'HD-12': 22032,
+    'HD-09': 32076, 'HD-08': 32076
+}
+
+RS100_TARGET_MAP = {
+    'HD-20': 23600, 'HD-16': 23000, 'HD-15': 23000,
+    'HD-14': 30000, 'HD-13': 30000, 'HD-12': 33000,
+    'HD-09': 45000, 'HD-08': 45000
+}
+
+CAPACITY_MAP = {
+    'HD-20': 77040, 'HD-16': 76320, 'HD-15': 83520,
+    'HD-14': 86400, 'HD-13': 84960, 'HD-12': 97920,
+    'HD-09': 129600, 'HD-08': 129600
+}
+
 
 def process_excel(file):
-
-    all_data = []
-    wb = openpyxl.load_workbook(file, data_only=True)
-
     # ==========================
-    # EXTRACTION (DYNAMIC)
+    # EXTRACTION (finds every day-block, any column layout, skips Sundays)
     # ==========================
-    for sheet_name in wb.sheetnames:
-        sheet = wb[sheet_name]
-
-        if sheet.max_row < 10:
-            continue
-
-        block_starts = [
-            row for row in range(1, sheet.max_row + 1)
-            if is_date_cell(sheet.cell(row=row, column=21).value)
-        ]
-
-        for block_start in block_starts:
-            block_date = extract_date(sheet.cell(row=block_start, column=21).value)
-            current_row = block_start + 6
-
-            while True:
-                if current_row > sheet.max_row:
-                    break
-
-                machine = sheet.cell(row=current_row, column=2).value
-                if not machine:
-                    break
-
-                try:
-                    operator_d = sheet.cell(row=current_row, column=3).value
-                    roller_d = sheet.cell(row=current_row, column=5).value
-                    weight_d = sheet.cell(row=current_row, column=6).value
-                    quantity_d = sheet.cell(row=current_row, column=7).value
-                    remarks_d = sheet.cell(row=current_row, column=9).value
-
-                    operator_n = sheet.cell(row=current_row, column=11).value
-                    roller_n = sheet.cell(row=current_row, column=15).value
-                    weight_n = sheet.cell(row=current_row, column=16).value
-                    quantity_n = sheet.cell(row=current_row, column=17).value
-                    remarks_n = sheet.cell(row=current_row, column=18).value
-
-                    machine = str(machine).strip().upper()
-
-                    for op in split_operators(operator_d):
-                        all_data.append({
-                            'Sheet': sheet_name,
-                            'Date': block_date,
-                            'Machine': machine,
-                            'Shift': 'Day',
-                            'Operator': op,
-                            'RollerSize': str(roller_d),
-                            'Weight': weight_d,
-                            'Quantity': quantity_d,
-                            'Remarks': remarks_d
-                        })
-
-                    for op in split_operators(operator_n):
-                        all_data.append({
-                            'Sheet': sheet_name,
-                            'Date': block_date,
-                            'Machine': machine,
-                            'Shift': 'Night',
-                            'Operator': op,
-                            'RollerSize': str(roller_n),
-                            'Weight': weight_n,
-                            'Quantity': quantity_n,
-                            'Remarks': remarks_n
-                        })
-
-                except:
-                    pass
-
-                current_row += 1
-
-    if not all_data:
-        raise ValueError("No data extracted")
-
-    df = pd.DataFrame(all_data)
-
-    # ==========================
-    # CLEAN
-    # ==========================
-    df['Date'] = pd.to_datetime(df['Date'], errors='coerce').dt.date
+    df = extract_rows(file, HD_MACHINES, skip_sundays=SKIP_SUNDAYS)
     df['Quantity'] = pd.to_numeric(df['Quantity'], errors='coerce').fillna(0)
+
+    # ==========================
+    # OPERATOR NAMES (spelling clean-up)
+    # ==========================
+    analysis = analyse_operators(df, HD_MACHINES, aliases=HD_ALIASES)
+    df['Operator_Clean'] = df['Operator'].map(lambda n: clean_name_for(analysis, n))
 
     # ==========================
     # TARGETS
     # ==========================
-    target_map = {
-        'HD-20': 15600, 'HD-16': 17499,'HD-15': 17499,
-        'HD-14': 19440, 'HD-13': 21027, 'HD-12': 22032,
-        'HD-09': 32076, 'HD-08': 32076
-    }
-
-    rs100_target_map = {
-        'HD-20': 23600, 'HD-16': 23000,'HD-15': 23000,
-        'HD-14': 30000, 'HD-13': 30000, 'HD-12': 33000,
-        'HD-09': 45000, 'HD-08': 45000
-    }
-
-    df['Target'] = df['Machine'].map(target_map)
-    df['Rs 100 Target'] = df['Machine'].map(rs100_target_map)
-
-    df['Rs 100 Bonus'] = np.where(
-        df['Quantity'] > df['Rs 100 Target'], 100, 0
-    )
+    df['Target'] = df['Machine'].map(TARGET_MAP)
+    df['Rs 100 Target'] = df['Machine'].map(RS100_TARGET_MAP)
+    df['Rs 100 Bonus'] = np.where(df['Quantity'] > df['Rs 100 Target'], 100, 0)
 
     # ==========================
     # CAPACITY
     # ==========================
-    capacity_map = {
-        'HD-20': 77040, 'HD-16': 76320, 'HD-15': 83520,
-        'HD-14': 86400, 'HD-13': 84960, 'HD-12': 97920,
-        'HD-09': 129600, 'HD-08': 129600
-    }
-
-    df['Machine Capacity'] = df['Machine'].map(capacity_map)
+    df['Machine Capacity'] = df['Machine'].map(CAPACITY_MAP)
     df['Shift Capacity'] = df['Machine Capacity'] / 2
 
     # ==========================
     # UTILIZATION + RUNTIME
     # ==========================
-    df['Utilization %'] = np.ceil(
-        (df['Quantity'] / df['Shift Capacity']) * 100
-    )
+    df['Utilization %'] = np.ceil((df['Quantity'] / df['Shift Capacity']) * 100)
+    df['Runtime (mins)'] = np.ceil((df['Quantity'] / df['Shift Capacity']) * 720)
 
-    df['Runtime (mins)'] = np.ceil(
-        (df['Quantity'] / df['Shift Capacity']) * 720
-    )
+    detailed = df[['Sheet', 'Date', 'Machine', 'Shift', 'Operator', 'RollerSize', 'Weight', 'Quantity',
+                   'Remarks', 'Target', 'Rs 100 Target', 'Rs 100 Bonus', 'Machine Capacity',
+                   'Shift Capacity', 'Utilization %', 'Runtime (mins)', 'Operator_Clean', 'Operator_Count']]
+
+    # Machine / roller totals: when two operators shared one machine-shift the sheet row was copied
+    # once per operator, so count each machine-shift only once here.
+    per_machine = df.drop_duplicates(
+        subset=['Sheet', 'Date', 'Machine', 'Shift', 'Row_Type', 'RollerSize', 'Weight', 'Quantity', 'Remarks'])
 
     # ==========================
     # MACHINE SUMMARY
     # ==========================
-    machine_summary = df.groupby('Machine').agg(
-        Total_Quantity=('Quantity','sum'),
-        Total_Target=('Target','sum'),
-        Total_Rs100_Target=('Rs 100 Target','sum'),
-        Total_Runtime=('Runtime (mins)','sum'),
-        Total_Capacity=('Shift Capacity','sum'),
-        Avg_Utilization=('Utilization %','mean')
+    machine_summary = per_machine.groupby('Machine').agg(
+        Total_Quantity=('Quantity', 'sum'),
+        Total_Target=('Target', 'sum'),
+        Total_Rs100_Target=('Rs 100 Target', 'sum'),
+        Total_Runtime=('Runtime (mins)', 'sum'),
+        Total_Capacity=('Shift Capacity', 'sum'),
+        Avg_Utilization=('Utilization %', 'mean')
     ).reset_index()
 
     machine_summary['Avg_Utilization'] = np.ceil(machine_summary['Avg_Utilization'])
@@ -176,21 +97,25 @@ def process_excel(file):
     # ==========================
     # ROLLER SUMMARY
     # ==========================
-    roller_summary = df.groupby('RollerSize').agg(
-        Total_Quantity=('Quantity','sum')
-    ).reset_index()
+    roller_summary = per_machine.assign(
+        RollerSize=per_machine['RollerSize'].replace('', '(blank)')
+    ).groupby('RollerSize').agg(Total_Quantity=('Quantity', 'sum')).reset_index()
 
     # ==========================
-    # ATTENDANCE
+    # ATTENDANCE (clean names, "NO NAME" is not a person)
     # ==========================
-    attendance_df = df[['Date','Shift','Operator']].drop_duplicates()
+    work = analysis['work']
+    attendance_df = work[['Date', 'Shift', 'Operator_Clean']].drop_duplicates().rename(
+        columns={'Operator_Clean': 'Operator'})
 
     operator_attendance = attendance_df.groupby('Operator').agg(
-        Days_Present=('Date','nunique')
+        Days_Present=('Date', 'nunique')
     ).reset_index()
 
-    daily_attendance = attendance_df.groupby(['Date','Shift']).agg(
-        Present=('Operator','nunique')
+    # people present per day/shift - a joint "A / B" entry counts as two people
+    people = attendance_df.assign(Operator=attendance_df['Operator'].str.split(' / ')).explode('Operator')
+    daily_attendance = people.drop_duplicates().groupby(['Date', 'Shift']).agg(
+        Present=('Operator', 'nunique')
     ).reset_index()
 
     # ==========================
@@ -198,11 +123,28 @@ def process_excel(file):
     # ==========================
     output = BytesIO()
     with pd.ExcelWriter(output, engine='openpyxl') as writer:
-        df.to_excel(writer, sheet_name='Detailed_Data', index=False)
+        detailed.to_excel(writer, sheet_name='Detailed_Data', index=False)
         machine_summary.to_excel(writer, sheet_name='Machine_Summary', index=False)
         roller_summary.to_excel(writer, sheet_name='Roller_Summary', index=False)
         operator_attendance.to_excel(writer, sheet_name='Operator_Attendance', index=False)
         daily_attendance.to_excel(writer, sheet_name='Daily_Attendance', index=False)
 
+        # operator totals, date-wise view, drop-down lookup, ranking, one sheet per operator
+        write_analysis_sheets(writer, df, analysis, HD_MACHINES)
+
     output.seek(0)
     return output
+
+
+if __name__ == "__main__":
+    import sys
+
+    if len(sys.argv) < 2:
+        print("Usage: python excel_parser.py input.xlsx [output.xlsx]")
+        raise SystemExit(1)
+
+    src = sys.argv[1]
+    dst = sys.argv[2] if len(sys.argv) > 2 else "processed_data.xlsx"
+    with open(dst, "wb") as f:
+        f.write(process_excel(src).getvalue())
+    print(f"Saved {dst}")
