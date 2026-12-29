@@ -5,8 +5,8 @@ from io import BytesIO
 import numpy as np
 import pandas as pd
 
-from extractor_core import (SKIP_SUNDAYS, analyse_operators, clean_name_for, extract_rows,
-                            write_analysis_sheets)
+from extractor_core import (SKIP_SUNDAYS, analyse_operators, clean_name_for, extract_rows, month_of,
+                            scan_months, write_analysis_sheets)
 
 # machines in the order they appear in the sheet
 HD_MACHINES = ["HD-20", "HD-16", "HD-15", "HD-14", "HD-13", "HD-12", "HD-09", "HD-08"]
@@ -39,11 +39,13 @@ CAPACITY_MAP = {
 }
 
 
-def process_excel(file):
+def process_excel(file, months=None):
+    """months = optional list such as ['2026-10', '2026-11'] to report only those months."""
     # ==========================
     # EXTRACTION (finds every day-block, any column layout, skips Sundays)
     # ==========================
-    df = extract_rows(file, HD_MACHINES, skip_sundays=SKIP_SUNDAYS)
+    df = extract_rows(file, HD_MACHINES, skip_sundays=SKIP_SUNDAYS, months=months)
+    warnings = df.attrs.get("warnings", [])
     df['Quantity'] = pd.to_numeric(df['Quantity'], errors='coerce').fillna(0)
 
     # ==========================
@@ -73,7 +75,7 @@ def process_excel(file):
 
     detailed = df[['Sheet', 'Date', 'Machine', 'Shift', 'Operator', 'RollerSize', 'Weight', 'Quantity',
                    'Remarks', 'Target', 'Rs 100 Target', 'Rs 100 Bonus', 'Machine Capacity',
-                   'Shift Capacity', 'Utilization %', 'Runtime (mins)', 'Operator_Clean', 'Operator_Count']]
+                   'Shift Capacity', 'Utilization %', 'Runtime (mins)', 'Operator_Clean', 'Operator_Count', 'Month']]
 
     # Machine / roller totals: when two operators shared one machine-shift the sheet row was copied
     # once per operator, so count each machine-shift only once here.
@@ -111,10 +113,13 @@ def process_excel(file):
     work = analysis['work']
     attendance_df = work[['Date', 'Shift', 'Operator_Clean']].drop_duplicates().rename(
         columns={'Operator_Clean': 'Operator'})
+    attendance_df['Month'] = attendance_df['Date'].map(month_of)
 
-    operator_attendance = attendance_df.groupby('Operator').agg(
-        Days_Present=('Date', 'nunique')
-    ).reset_index()
+    # days present per operator, one column per month + total
+    operator_attendance = (attendance_df.groupby(['Operator', 'Month'])['Date'].nunique()
+                           .unstack('Month', fill_value=0))
+    operator_attendance['Total'] = operator_attendance.sum(axis=1)
+    operator_attendance = operator_attendance.reset_index()
 
     # people present per day/shift - a joint "A / B" entry counts as two people
     people = attendance_df.assign(Operator=attendance_df['Operator'].str.split(' / ')).explode('Operator')
@@ -137,6 +142,7 @@ def process_excel(file):
         write_analysis_sheets(writer, df, analysis, HD_MACHINES)
 
     output.seek(0)
+    output.warnings = warnings          # shown on the website (unreadable dates, duplicate dates)
     return output
 
 

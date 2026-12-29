@@ -1,5 +1,6 @@
+import calendar
 import re
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from io import BytesIO
 
 import openpyxl
@@ -546,7 +547,7 @@ def _safe_sheet_name(name, used):
     return candidate
 
 
-def write_operator_sheets(book, work, used_names, machines):
+def write_operator_sheets(book, work, used_names, machines, monthly=None):
     """One sheet per single operator: all their rows date-wise + totals at the end."""
     from openpyxl.styles import Font
 
@@ -594,19 +595,95 @@ def write_operator_sheets(book, work, used_names, machines):
         ws.append(["", "", "", "GRAND TOTAL", round(by["W"].sum(), 2), round(by["Q"].sum(), 2)])
         _fill_row(ws, ws.max_row, 6, bold=True, fill="D9E1F2")
 
+        if monthly is not None:
+            mm = monthly[(monthly["Operator"] == op) & (monthly["Type"] == "Single")]
+            ws.append([])
+            ws.append(["", "", "", "MONTH-WISE TOTAL", "Weight", "Quantity", "Days_Present",
+                       "Multi_Machine_Days", "Day_And_Night_Days"])
+            _fill_row(ws, ws.max_row, 9, bold=True, fill="D9E1F2")
+            for r in mm.itertuples():
+                ws.append(["", "", "", r.Month, r.Total_Weight, r.Total_Rollers, r.Days_Present,
+                           r.Multi_Machine_Days, r.Day_And_Night_Days])
+
         ws.append([])
         _write_legend(ws, ws.max_row + 1, 1)
         _tidy_sheet(ws)
 
 
 # ==========================
-# DROP-DOWN LOOKUP SHEET
+# MONTHS (the bonus is paid month by month)
 # ==========================
-def write_lookup_sheet(book, work, totals, machines):
+ALL_MONTHS = "All months"
+
+
+def month_of(d):
+    return f"{d.year}-{d.month:02d}" if d is not None and not pd.isna(d) else ""
+
+
+def build_month_info(all_dates):
+    """One row per month (plus an 'All months' row first): working days, first/last date, status."""
+    dates = [d for d in all_dates if d is not None and not pd.isna(d)]
+    rows = []
+    for m in sorted({month_of(d) for d in dates}):
+        ds = sorted(d for d in dates if month_of(d) == m)
+        y, mo = int(m[:4]), int(m[5:])
+        last_cal = date(y, mo, calendar.monthrange(y, mo)[1])
+        while last_cal.weekday() == 6:                       # last non-Sunday day of the month
+            last_cal -= timedelta(days=1)
+        complete = (last_cal - ds[-1]).days <= 2
+        rows.append({"Month": m, "Working_Days": len(ds), "First_Date": ds[0], "Last_Date": ds[-1],
+                     "Status": "Complete" if complete else f"Part month (data up to {ds[-1]:%d-%b})"})
+    info = pd.DataFrame(rows)
+    if info.empty:
+        return info
+    all_row = {"Month": ALL_MONTHS, "Working_Days": int(info["Working_Days"].sum()),
+               "First_Date": info["First_Date"].min(), "Last_Date": info["Last_Date"].max(),
+               "Status": "Complete" if (info["Status"] == "Complete").all() else "Includes a part month"}
+    return pd.concat([pd.DataFrame([all_row]), info], ignore_index=True)
+
+
+def build_monthly(work, daily, month_info):
+    """One row per operator per month: attendance, bonus days, rollers, weight."""
+    w = work.copy()
+    w["Month"] = w["Date"].map(month_of)
+    w = w[w["Month"] != ""]
+    keys = ["Operator_Clean", "Operator_Type", "Month"]
+    present = w.groupby(keys)["Date"].nunique().rename("Days_Present")
+    prod = w[(w["_w"] != 0) | (w["_q"] != 0)]
+    sums = prod.groupby(keys).agg(Total_Rollers=("_q", "sum"), Total_Weight=("_w", "sum"))
+    d = daily.copy()
+    d["Month"] = d["Date"].map(month_of)
+    flags = d.groupby(["Operator", "Type", "Month"]).agg(
+        Days_Worked=("Date", "nunique"),
+        Multi_Machine_Days=("Machine_Count", lambda c: int((c >= 2).sum())),
+        Day_And_Night_Days=("Shifts_Present", lambda c: int((c == "Day + Night").sum())),
+    )
+    flags.index.names = keys
+    m = pd.concat([present, sums, flags], axis=1).reset_index().fillna(0)
+    working = month_info.set_index("Month")["Working_Days"]
+    m["Working_Days"] = m["Month"].map(working)
+    m["Attendance_Pct"] = m["Days_Present"] / m["Working_Days"]
+    m = m.rename(columns={"Operator_Clean": "Operator", "Operator_Type": "Type"})
+    m["_o"] = m["Type"].map({"Single": 0, "Joint": 1})
+    m["_n"] = m["Operator"].str.lower()
+    m = m.sort_values(["Month", "_o", "_n"]).drop(columns=["_o", "_n"])
+    m["Total_Rollers"] = m["Total_Rollers"].round(2)
+    m["Total_Weight"] = m["Total_Weight"].round(2)
+    for c in ("Days_Present", "Days_Worked", "Multi_Machine_Days", "Day_And_Night_Days", "Working_Days"):
+        m[c] = m[c].astype(int)
+    cols = ["Month", "Operator", "Type", "Days_Present", "Working_Days", "Attendance_Pct", "Days_Worked",
+            "Multi_Machine_Days", "Day_And_Night_Days", "Total_Rollers", "Total_Weight"]
+    return m[cols].reset_index(drop=True)
+
+
+# ==========================
+# DROP-DOWN LOOKUP SHEET (operator + month)
+# ==========================
+def write_lookup_sheet(book, work, totals, machines, month_info):
     """
-    'Operator_Lookup': pick an operator in cell B1 (drop-down) and the sheet shows that
-    operator's date-wise data, roller-wise totals and bonus remarks. Everything is
-    formula-driven from the helper sheet 'Lookup_Data', so no macros are needed.
+    'Operator_Lookup': pick an operator (B1) and a month (B2) from the drop-downs and the sheet shows that
+    operator's date-wise data, roller-wise totals and bonus remarks for that month (or all months).
+    Everything is formula-driven from the helper sheet 'Lookup_Data', so no macros are needed.
     """
     from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
     from openpyxl.formatting.rule import FormulaRule
@@ -614,6 +691,8 @@ def write_lookup_sheet(book, work, totals, machines):
 
     MACHINE_ORDER = {m: i for i, m in enumerate(machines)}
     singles = work[work["Operator_Type"] == "Single"].copy()
+    singles["Month"] = singles["Date"].map(month_of)
+    singles = singles[singles["Month"] != ""]
     singles["_m"] = singles["Machine"].map(MACHINE_ORDER)
     singles["_s"] = singles["Shift"].map({"Day": 0, "Night": 1})
     singles = singles.rename(columns={"_w": "W", "_q": "Q"})
@@ -622,65 +701,87 @@ def write_lookup_sheet(book, work, totals, machines):
     # ---------- helper sheet with the raw rows ----------
     ld = book.create_sheet("Lookup_Data")
     ld.append(["Operator", "Date", "Machine", "Shift", "RollerSize", "Weight", "Quantity",
-               "Machines_That_Date", "Shifts_That_Date", "Bonus_Remark", "Remarks", "Key", "",
-               "Operator", "RollerSize", "Weight", "Quantity", "Key", "", "Operator list"])
+               "Machines_That_Date", "Shifts_That_Date", "Bonus_Remark", "Remarks", "Key_All", "Key_Month", "",
+               "Operator", "RollerSize", "Weight", "Quantity", "Key_All", "Key_Month", "", "Operator list"])
     max_rows = 0
     for op in operators:
         g = singles[singles["Operator_Clean"] == op].sort_values(["Date", "_s", "_m"])
         info = {d: _date_info(gd.rename(columns={"W": "_w", "Q": "_q"})) for d, gd in g.groupby("Date")}
+        month_counter = {}
         for i, r in enumerate(g.itertuples(), start=1):
             n_mach, shifts_txt, remark, _ = info[r.Date]
+            month_counter[r.Month] = month_counter.get(r.Month, 0) + 1
             ld.append([op, r.Date, r.Machine, r.Shift, r.RollerSize_Clean, round(r.W, 2), round(r.Q, 2),
-                       n_mach, shifts_txt, remark, r.Remarks or None, f"{op}|{i}"])
+                       n_mach, shifts_txt, remark, r.Remarks or None,
+                       f"{op}|{i}", f"{op}|{r.Month}|{month_counter[r.Month]}"])
             ld.cell(row=ld.max_row, column=2).number_format = "DD-MMM-YYYY"
         max_rows = max(max_rows, len(g))
     last_data = ld.max_row
 
     max_rollers, row = 0, 2
-    for op in operators:
-        g = singles[singles["Operator_Clean"] == op]
-        by = (g[(g["W"] != 0) | (g["Q"] != 0)].groupby("RollerSize_Clean")[["W", "Q"]].sum()
+
+    def put_rollers(op, frame, key_col, key_prefix):
+        nonlocal row, max_rollers
+        by = (frame[(frame["W"] != 0) | (frame["Q"] != 0)].groupby("RollerSize_Clean")[["W", "Q"]].sum()
               .sort_values("Q", ascending=False))
         for i, (size, vals) in enumerate(by.iterrows(), start=1):
-            ld.cell(row=row, column=14, value=op)
-            ld.cell(row=row, column=15, value=size)
-            ld.cell(row=row, column=16, value=round(vals["W"], 2))
-            ld.cell(row=row, column=17, value=round(vals["Q"], 2))
-            ld.cell(row=row, column=18, value=f"{op}|{i}")
+            ld.cell(row=row, column=15, value=op)
+            ld.cell(row=row, column=16, value=size)
+            ld.cell(row=row, column=17, value=round(vals["W"], 2))
+            ld.cell(row=row, column=18, value=round(vals["Q"], 2))
+            ld.cell(row=row, column=key_col, value=f"{key_prefix}|{i}")
             row += 1
         max_rollers = max(max_rollers, len(by))
+
+    for op in operators:
+        g = singles[singles["Operator_Clean"] == op]
+        put_rollers(op, g, 19, op)
+        for m, gm in g.groupby("Month"):
+            put_rollers(op, gm, 20, f"{op}|{m}")
     last_roll = row - 1
     for i, op in enumerate(operators, start=2):
-        ld.cell(row=i, column=20, value=op)
+        ld.cell(row=i, column=22, value=op)
     last_op = len(operators) + 1
     _tidy_sheet(ld)
 
     # ---------- the lookup sheet ----------
     ws = book.create_sheet("Operator_Lookup")
     thin = Side(style="thin", color="999999")
-    ws["A1"] = "Select operator  >"
-    ws["A1"].font = Font(bold=True, size=12)
-    ws["B1"] = operators[0]
-    ws["B1"].font = Font(bold=True, size=12)
-    ws["B1"].fill = PatternFill("solid", start_color="DDEBF7", end_color="DDEBF7")
-    ws["B1"].border = Border(left=thin, right=thin, top=thin, bottom=thin)
-    ws.merge_cells("B1:C1")
-    ws["D1"] = "(click the cell and use the drop-down arrow to pick a name)"
-    ws["D1"].font = Font(italic=True, color="666666")
-    dv = DataValidation(type="list", formula1=f"=Lookup_Data!$T$2:$T${last_op}", allow_blank=False,
-                        showErrorMessage=True, errorTitle="Operator", error="Please pick a name from the list.")
-    ws.add_data_validation(dv)
-    dv.add("B1")
+    blue = PatternFill("solid", start_color="DDEBF7", end_color="DDEBF7")
+    head = PatternFill("solid", start_color="D9E1F2", end_color="D9E1F2")
+    n_months = len(month_info)
 
-    labels = [("Total Weight", "C"), ("Total Quantity", "D"), ("Days Worked", "E"),
-              ("Days with 2+ machines", "F"), ("Days Day + Night", "G")]
-    # summary block (labels in row 3, values in row 4)
+    def selector(row_no, label, value, hint, list_ref):
+        ws.cell(row=row_no, column=1, value=label).font = Font(bold=True, size=12)
+        c = ws.cell(row=row_no, column=2, value=value)
+        c.font = Font(bold=True, size=12)
+        c.fill = blue
+        c.border = Border(left=thin, right=thin, top=thin, bottom=thin)
+        ws.merge_cells(start_row=row_no, start_column=2, end_row=row_no, end_column=3)
+        h = ws.cell(row=row_no, column=4, value=hint)
+        h.font = Font(italic=True, color="666666")
+        dv = DataValidation(type="list", formula1=list_ref, allow_blank=False, showErrorMessage=True,
+                            errorTitle="Please pick from the list", error="Please pick a value from the drop-down.")
+        ws.add_data_validation(dv)
+        dv.add(f"B{row_no}")
+
+    selector(1, "Select operator  >", operators[0], "(click the cell and use the drop-down arrow)",
+             f"=Lookup_Data!$V$2:$V${last_op}")
+    selector(2, "Select month  >", ALL_MONTHS, "('All months' = the whole period)",
+             f"=Months!$A$2:$A${n_months + 1}")
+    ws["A5"] = '=IFERROR(INDEX(Months!$E:$E,MATCH($B$2,Months!$A:$A,0)),"")'
+    ws["A5"].font = Font(italic=True, bold=True, color="C00000")
+
+    labels = [("Total Weight", "K"), ("Total Quantity", "J"), ("Days Present", "D"),
+              ("Days with 2+ machines", "H"), ("Days Day + Night", "I")]
     for i, (label, col) in enumerate(labels, start=1):
-        ws.cell(row=3, column=i, value=label).font = Font(bold=True)
-        ws.cell(row=3, column=i).fill = PatternFill("solid", start_color="D9E1F2", end_color="D9E1F2")
-        ws.cell(row=3, column=i).alignment = Alignment(horizontal="center", wrap_text=True)
-        v = ws.cell(row=4, column=i,
-                    value=f'=IFERROR(INDEX(Operator_Totals!${col}:${col},MATCH($B$1,Operator_Totals!$A:$A,0)),0)')
+        c = ws.cell(row=3, column=i, value=label)
+        c.font = Font(bold=True)
+        c.fill = head
+        c.alignment = Alignment(horizontal="center", wrap_text=True)
+        v = ws.cell(row=4, column=i, value=(
+            f'=SUMIFS(Operator_Monthly!${col}:${col},Operator_Monthly!$B:$B,$B$1,'
+            f'Operator_Monthly!$A:$A,IF($B$2="{ALL_MONTHS}","*",$B$2))'))
         v.font = Font(bold=True, size=12)
         v.alignment = Alignment(horizontal="center")
         v.number_format = "#,##0"
@@ -693,49 +794,50 @@ def write_lookup_sheet(book, work, totals, machines):
     for i, h in enumerate(heads, start=1):
         c = ws.cell(row=header_row, column=i, value=h)
         c.font = Font(bold=True)
-        c.fill = PatternFill("solid", start_color="D9E1F2", end_color="D9E1F2")
+        c.fill = head
     first = header_row + 1
     last = header_row + max_rows + 5
     for r in range(first, last + 1):
         seq = f"ROWS($A${first}:$A{r})"
-        match = f'MATCH($B$1&"|"&{seq},Lookup_Data!$L$2:$L${last_data},0)'
+        ws.cell(row=r, column=16, value=(
+            f'=IFERROR(IF($B$2="{ALL_MONTHS}",MATCH($B$1&"|"&{seq},Lookup_Data!$L$2:$L${last_data},0),'
+            f'MATCH($B$1&"|"&$B$2&"|"&{seq},Lookup_Data!$M$2:$M${last_data},0)),"")'))
         for i, sc in enumerate(src_cols, start=1):
             rng = f"Lookup_Data!${sc}$2:${sc}${last_data}"
-            if sc in text_cols:
-                f = f'=IFERROR(INDEX({rng},{match})&"","")'
-            else:
-                f = f'=IFERROR(INDEX({rng},{match}),"")'
-            ws.cell(row=r, column=i, value=f)
+            inner = f"INDEX({rng},$P{r})" + ('&""' if sc in text_cols else "")
+            ws.cell(row=r, column=i, value=f'=IF($P{r}="","",{inner})')
         ws.cell(row=r, column=1).number_format = "DD-MMM-YYYY"
 
     # roller-wise totals block (columns L:N)
     for i, h in enumerate(["RollerSize", "Weight", "Quantity"], start=12):
         c = ws.cell(row=header_row, column=i, value=h)
         c.font = Font(bold=True)
-        c.fill = PatternFill("solid", start_color="D9E1F2", end_color="D9E1F2")
+        c.fill = head
     ws.cell(row=header_row - 1, column=12, value="ROLLER-WISE TOTAL").font = Font(bold=True)
-    for r in range(first, header_row + max_rollers + 5):
+    for r in range(first, header_row + max_rollers + 6):
         seq = f"ROWS($L${first}:$L{r})"
-        match = f'MATCH($B$1&"|"&{seq},Lookup_Data!$R$2:$R${last_roll},0)'
-        ws.cell(row=r, column=12, value=f'=IFERROR(INDEX(Lookup_Data!$O$2:$O${last_roll},{match})&"","")')
-        ws.cell(row=r, column=13, value=f'=IFERROR(INDEX(Lookup_Data!$P$2:$P${last_roll},{match}),"")')
-        ws.cell(row=r, column=14, value=f'=IFERROR(INDEX(Lookup_Data!$Q$2:$Q${last_roll},{match}),"")')
+        ws.cell(row=r, column=17, value=(
+            f'=IFERROR(IF($B$2="{ALL_MONTHS}",MATCH($B$1&"|"&{seq},Lookup_Data!$S$2:$S${last_roll},0),'
+            f'MATCH($B$1&"|"&$B$2&"|"&{seq},Lookup_Data!$T$2:$T${last_roll},0)),"")'))
+        ws.cell(row=r, column=12, value=f'=IF($Q{r}="","",INDEX(Lookup_Data!$P$2:$P${last_roll},$Q{r})&"")')
+        ws.cell(row=r, column=13, value=f'=IF($Q{r}="","",INDEX(Lookup_Data!$Q$2:$Q${last_roll},$Q{r}))')
+        ws.cell(row=r, column=14, value=f'=IF($Q{r}="","",INDEX(Lookup_Data!$R$2:$R${last_roll},$Q{r}))')
 
     # colours (same meaning as the other sheets)
     rng = f"A{first}:J{last}"
     both = f'AND(ISNUMBER(SEARCH("machines",$I{first})),ISNUMBER(SEARCH("Day and Night",$I{first})))'
-    ws.conditional_formatting.add(rng, FormulaRule(formula=[both], stopIfTrue=True, font=Font(bold=True),
-                                  fill=PatternFill("solid", start_color=FILL_BOTH, end_color=FILL_BOTH)))
-    ws.conditional_formatting.add(rng, FormulaRule(formula=[f'ISNUMBER(SEARCH("machines",$I{first}))'], stopIfTrue=True,
-                                  font=Font(bold=True),
-                                  fill=PatternFill("solid", start_color=FILL_MULTI, end_color=FILL_MULTI)))
-    ws.conditional_formatting.add(rng, FormulaRule(formula=[f'ISNUMBER(SEARCH("Day and Night",$I{first}))'], stopIfTrue=True,
-                                  font=Font(bold=True),
-                                  fill=PatternFill("solid", start_color=FILL_DAYNIGHT, end_color=FILL_DAYNIGHT)))
+    for formula, color in ((both, FILL_BOTH),
+                           (f'ISNUMBER(SEARCH("machines",$I{first}))', FILL_MULTI),
+                           (f'ISNUMBER(SEARCH("Day and Night",$I{first}))', FILL_DAYNIGHT)):
+        ws.conditional_formatting.add(rng, FormulaRule(
+            formula=[formula], stopIfTrue=True, font=Font(bold=True),
+            fill=PatternFill("solid", start_color=color, end_color=color)))
     _write_legend(ws, 3, 12)
     ws.cell(row=2, column=12, value="Colour key").font = Font(bold=True)
     for col, w in zip("ABCDEFGHIJKLMN", [20, 12, 10, 16, 14, 14, 20, 18, 44, 28, 3, 36, 12, 14]):
         ws.column_dimensions[col].width = w
+    for col in ("P", "Q"):
+        ws.column_dimensions[col].hidden = True
     ws.row_dimensions[3].height = 32
     ws.freeze_panes = ws.cell(row=first, column=1)
 
@@ -745,52 +847,83 @@ def write_lookup_sheet(book, work, totals, machines):
 
 
 # ==========================
-# OPERATOR RANKING
+# OPERATOR RANKING (live: pick a month, the table re-ranks itself)
 # ==========================
-def build_ranking_inputs(work, totals, all_dates):
-    singles = work[work["Operator_Type"] == "Single"]
-    present = singles.groupby("Operator_Clean").agg(
-        Days_Present=("Date", "nunique"), First_Seen=("Date", "min"), Last_Seen=("Date", "max")).reset_index()
-    present = present.rename(columns={"Operator_Clean": "Operator"})
-    t = totals[totals["Type"] == "Single"][["Operator", "Total_Weight", "Total_Quantity",
-                                            "Multi_Machine_Days", "Day_And_Night_Days"]]
-    r = present.merge(t, on="Operator", how="left").fillna(0)
-    all_dates = sorted(all_dates)
-    r["Attendance_Pct"] = r["Days_Present"] / len(all_dates)
-    r["Active_Days"] = [sum(1 for d in all_dates if a <= d <= b) for a, b in zip(r["First_Seen"], r["Last_Seen"])]
-    r["Attendance_Active_Pct"] = r["Days_Present"] / r["Active_Days"].clip(lower=1)
-
-    w = RANK_WEIGHTS
-    parts = {"Days_Present": w["Attendance"], "Total_Weight": w["Weight"], "Total_Quantity": w["Rollers"],
-             "Multi_Machine_Days": w["Multi_Machine"], "Day_And_Night_Days": w["Day_And_Night"]}
-    score = 0
-    for col, wt in parts.items():
-        mx = r[col].max() or 1
-        score = score + wt * r[col] / mx
-    r["Score"] = 100 * score / sum(parts.values())
-    return r.sort_values("Score", ascending=False).reset_index(drop=True), len(all_dates)
-
-
-def write_ranking_sheet(book, ranking, total_days, all_dates):
+def write_ranking_sheets(book, monthly, month_info):
     from openpyxl.formatting.rule import FormulaRule
-    from openpyxl.styles import Alignment, Font, PatternFill
+    from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+    from openpyxl.worksheet.datavalidation import DataValidation
 
+    ops = sorted(monthly.loc[monthly["Type"] == "Single", "Operator"].unique(), key=str.lower)
+    n = len(ops)
+    last = n + 1                       # last row on Ranking_Calc
+    W = "Operator_Ranking!"
+    wref = {"att": f"{W}$C$4", "multi": f"{W}$E$4", "dn": f"{W}$F$4", "roll": f"{W}$G$4", "wt": f"{W}$H$4"}
+
+    # ---------- calculation sheet ----------
+    calc = book.create_sheet("Ranking_Calc")
+    calc.append(["Operator", "Days_Present", "Multi_Machine_Days", "Day_And_Night_Days", "Total_Rollers",
+                 "Total_Weight", "Attendance_%", "Score", "Sort_Key", "Overall_Rank", "Rank_Attendance",
+                 "Rank_Multi_Machine", "Rank_Day_And_Night", "Rank_Rollers", "Rank_Weight"])
+    cols = {"B": "D", "C": "H", "D": "I", "E": "J", "F": "K"}          # calc col -> Operator_Monthly col
+    for i, op in enumerate(ops, start=2):
+        calc.cell(row=i, column=1, value=op)
+        for cc, mc in cols.items():
+            calc[f"{cc}{i}"] = (f"=SUMIFS(Operator_Monthly!${mc}:${mc},Operator_Monthly!$B:$B,$A{i},"
+                                f"Operator_Monthly!$A:$A,$R$1)")
+        calc[f"G{i}"] = f"=IFERROR(B{i}/$R$2,0)"
+        terms = [("att", "B"), ("multi", "C"), ("dn", "D"), ("roll", "E"), ("wt", "F")]
+        score = "+".join(f"IFERROR({wref[k]}*{c}{i}/MAX({c}$2:{c}${last}),0)" for k, c in terms)
+        calc[f"H{i}"] = (f"=IF(B{i}=0,0,IFERROR(100*({score})/SUM({wref['att']},{wref['multi']},"
+                         f"{wref['dn']},{wref['roll']},{wref['wt']}),0))")
+        calc[f"I{i}"] = f"=IF(B{i}=0,-1,H{i})"
+        calc[f"J{i}"] = f"=RANK(I{i},$I$2:$I${last})+COUNTIF($I$2:I{i},I{i})-1"
+        for rc, sc in zip("KLMNO", "BCDEF"):
+            calc[f"{rc}{i}"] = f"=RANK({sc}{i},{sc}$2:{sc}${last})"
+    sel = f"{W}$B$3"
+    params = [("Month filter", f'=IF({sel}="{ALL_MONTHS}","*",{sel})'),
+              ("Working days", f"=INDEX(Months!$B:$B,MATCH({sel},Months!$A:$A,0))"),
+              ("First date", f"=INDEX(Months!$C:$C,MATCH({sel},Months!$A:$A,0))"),
+              ("Last date", f"=INDEX(Months!$D:$D,MATCH({sel},Months!$A:$A,0))"),
+              ("Status", f"=INDEX(Months!$E:$E,MATCH({sel},Months!$A:$A,0))"),
+              ("Operators with data", f'=COUNTIF($B$2:$B${last},">0")')]
+    for i, (label, formula) in enumerate(params, start=1):
+        calc.cell(row=i, column=17, value=label)
+        calc.cell(row=i, column=18, value=formula)
+    calc["R3"].number_format = "DD-MMM-YYYY"
+    calc["R4"].number_format = "DD-MMM-YYYY"
+    _tidy_sheet(calc)
+
+    # ---------- the ranking sheet ----------
     ws = book.create_sheet("Operator_Ranking")
     first_row = 7
-    last_row = first_row + len(ranking) - 1
-    dates = sorted(all_dates)
-
     ws["A1"] = "Operator Ranking"
     ws["A1"].font = Font(bold=True, size=14)
-    ws["A2"] = (f"Based on {total_days} working days ({dates[0]:%d-%b-%Y} to {dates[-1]:%d-%b-%Y}), Sundays excluded. "
-                f"Rank 1 = best. Weight shows how much work was processed (heavy rollers are fewer in number).")
-    ws["A3"] = "Score weights (edit the yellow cells - Score and ranks update automatically):"
-    ws["A3"].font = Font(bold=True)
-    ws["B4"] = "Weight given to ->"
+    ws["A2"] = ('="Period: "&$B$3&" - "&Ranking_Calc!$R$2&" working days ("&TEXT(Ranking_Calc!$R$3,"dd-mmm-yyyy")'
+                '&" to "&TEXT(Ranking_Calc!$R$4,"dd-mmm-yyyy")&") - "&Ranking_Calc!$R$5'
+                '&".  Rank 1 = best. Weight shows how much work was processed (heavy rollers are fewer in number)."')
+    ws["A2"].font = Font(bold=True, color="C00000")
+    ws["A3"] = "Select month  >"
+    ws["A3"].font = Font(bold=True, size=12)
+    ws["B3"] = ALL_MONTHS
+    ws["B3"].font = Font(bold=True, size=12)
+    ws["B3"].fill = PatternFill("solid", start_color="DDEBF7", end_color="DDEBF7")
+    thin = Side(style="thin", color="999999")
+    ws["B3"].border = Border(left=thin, right=thin, top=thin, bottom=thin)
+    ws.merge_cells("B3:C3")
+    ws["D3"] = "(pick a month - the ranking below re-ranks itself)"
+    ws["D3"].font = Font(italic=True, color="666666")
+    dv = DataValidation(type="list", formula1=f"=Months!$A$2:$A${len(month_info) + 1}", allow_blank=False,
+                        showErrorMessage=True, errorTitle="Month", error="Please pick a value from the list.")
+    ws.add_data_validation(dv)
+    dv.add("B3")
+
+    ws["B4"] = "Score weights (edit yellow cells) ->"
     ws["B4"].alignment = Alignment(horizontal="right")
-    weight_cells = {"C": RANK_WEIGHTS["Attendance"], "E": RANK_WEIGHTS["Multi_Machine"],
-                    "F": RANK_WEIGHTS["Day_And_Night"], "G": RANK_WEIGHTS["Rollers"], "H": RANK_WEIGHTS["Weight"]}
-    for col, val in weight_cells.items():
+    ws["B4"].font = Font(bold=True)
+    weights = {"C": RANK_WEIGHTS["Attendance"], "E": RANK_WEIGHTS["Multi_Machine"],
+               "F": RANK_WEIGHTS["Day_And_Night"], "G": RANK_WEIGHTS["Rollers"], "H": RANK_WEIGHTS["Weight"]}
+    for col, val in weights.items():
         c = ws[f"{col}4"]
         c.value = val
         c.font = Font(bold=True)
@@ -799,8 +932,7 @@ def write_ranking_sheet(book, ranking, total_days, all_dates):
 
     heads = ["Overall_Rank", "Operator", "Days_Present", "Attendance_%", "Multi_Machine_Days", "Day_And_Night_Days",
              "Total_Rollers", "Total_Weight", "Avg_Weight_Per_Day", "Avg_Rollers_Per_Day", "Score",
-             "Rank_Attendance", "Rank_Multi_Machine", "Rank_Day_And_Night", "Rank_Rollers", "Rank_Weight",
-             "First_Seen", "Last_Seen", "Attendance_%_Active_Period", "Note"]
+             "Rank_Attendance", "Rank_Multi_Machine", "Rank_Day_And_Night", "Rank_Rollers", "Rank_Weight", "Note"]
     for i, h in enumerate(heads, start=1):
         c = ws.cell(row=6, column=i, value=h)
         c.font = Font(bold=True)
@@ -808,43 +940,41 @@ def write_ranking_sheet(book, ranking, total_days, all_dates):
         c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
     ws.row_dimensions[6].height = 36
 
-    L = lambda col: f"{col}${first_row}:{col}${last_row}"
-    for i, r in enumerate(ranking.itertuples(), start=first_row):
-        score = ("=IFERROR(100*(" + "+".join(f"{c}$4*{c}{i}/MAX({L(c)})" for c in "CEFGH")
-                 + ")/SUM(C$4,E$4,F$4,G$4,H$4),0)")
-        note = "" if r.Days_Present >= MIN_DAYS_FOR_RELIABLE_RANK else f"Only {int(r.Days_Present)} day(s) of data - rank not reliable"
-        row = [f"=RANK(K{i},{L('K')})", r.Operator, int(r.Days_Present), r.Attendance_Pct,
-               int(r.Multi_Machine_Days), int(r.Day_And_Night_Days), r.Total_Quantity, r.Total_Weight,
-               f"=IFERROR(H{i}/C{i},0)", f"=IFERROR(G{i}/C{i},0)", score,
-               f"=RANK(C{i},{L('C')})", f"=RANK(E{i},{L('E')})", f"=RANK(F{i},{L('F')})",
-               f"=RANK(G{i},{L('G')})", f"=RANK(H{i},{L('H')})",
-               r.First_Seen, r.Last_Seen, r.Attendance_Active_Pct, note]
-        for j, v in enumerate(row, start=1):
-            ws.cell(row=i, column=j, value=v)
-        ws.cell(row=i, column=4).number_format = "0.0%"
-        ws.cell(row=i, column=19).number_format = "0.0%"
-        for j in (7, 8, 9, 10):
-            ws.cell(row=i, column=j).number_format = "#,##0"
-        ws.cell(row=i, column=11).number_format = "0.0"
-        for j in (17, 18):
-            ws.cell(row=i, column=j).number_format = "DD-MMM-YYYY"
-        ws.cell(row=i, column=1).font = Font(bold=True)
-        ws.cell(row=i, column=2).font = Font(bold=True)
-        for j in range(1, 17):
-            if j not in (2,):
-                ws.cell(row=i, column=j).alignment = Alignment(horizontal="center")
+    pick = {"C": "B", "D": "G", "E": "C", "F": "D", "G": "E", "H": "F", "K": "H",
+            "L": "K", "M": "L", "N": "M", "O": "N", "P": "O"}              # ranking col -> Ranking_Calc col
+    for k in range(1, n + 1):
+        r = first_row + k - 1
+        ws[f"V{r}"] = (f'=IF(ROWS($A${first_row}:$A{r})<=Ranking_Calc!$R$6,'
+                       f'MATCH(ROWS($A${first_row}:$A{r}),Ranking_Calc!$J$2:$J${last},0),"")')
+        ws[f"A{r}"] = f'=IF($V{r}="","",ROWS($A${first_row}:$A{r}))'
+        ws[f"B{r}"] = f'=IF($V{r}="","",INDEX(Ranking_Calc!$A$2:$A${last},$V{r}))'
+        for col, cc in pick.items():
+            ws[f"{col}{r}"] = f'=IF($V{r}="","",INDEX(Ranking_Calc!${cc}$2:${cc}${last},$V{r}))'
+        ws[f"I{r}"] = f'=IF($V{r}="","",IFERROR(H{r}/C{r},0))'
+        ws[f"J{r}"] = f'=IF($V{r}="","",IFERROR(G{r}/C{r},0))'
+        ws[f"Q{r}"] = (f'=IF($V{r}="","",IF(C{r}<MIN({MIN_DAYS_FOR_RELIABLE_RANK},ROUNDUP(0.25*Ranking_Calc!$R$2,0)),'
+                       f'"Only "&C{r}&" day(s) of data - rank not reliable",""))')
+        ws[f"D{r}"].number_format = "0.0%"
+        for col in "GHIJ":
+            ws[f"{col}{r}"].number_format = "#,##0"
+        ws[f"K{r}"].number_format = "0.0"
+        ws[f"A{r}"].font = Font(bold=True)
+        ws[f"B{r}"].font = Font(bold=True)
+        for col in "ACDEFGHIJKLMNOP":
+            ws[f"{col}{r}"].alignment = Alignment(horizontal="center")
+    last_row = first_row + n - 1
 
-    top = f"A{first_row}:T{last_row}"
     for limit, color in ((1, "FFD966"), (2, "D9D9D9"), (3, "F4B183")):
-        ws.conditional_formatting.add(top, FormulaRule(formula=[f"$A{first_row}={limit}"], fill=PatternFill(
-            "solid", start_color=color, end_color=color)))
+        ws.conditional_formatting.add(f"A{first_row}:Q{last_row}", FormulaRule(
+            formula=[f"AND(ISNUMBER($A{first_row}),$A{first_row}={limit})"],
+            fill=PatternFill("solid", start_color=color, end_color=color)))
 
     ws.cell(row=last_row + 2, column=1,
             value="Score = weighted average of each measure divided by the best operator's value (best = 100%). "
-                  "Attendance_% = days present / all working days; the last '%' column only counts days between the "
-                  "operator's first and last appearance.").font = Font(italic=True)
-    for col, w in zip("ABCDEFGHIJKLMNOPQRST", [10, 20, 13, 13, 17, 18, 14, 14, 18, 18, 9, 16, 19, 19, 14, 13, 13, 13, 17, 48]):
+                  "Attendance_% = days present / working days in the selected period.").font = Font(italic=True)
+    for col, w in zip("ABCDEFGHIJKLMNOPQ", [11, 22, 13, 13, 17, 18, 14, 14, 18, 18, 9, 16, 19, 19, 14, 13, 48]):
         ws.column_dimensions[col].width = w
+    ws.column_dimensions["V"].hidden = True
     ws.freeze_panes = ws.cell(row=first_row, column=3)
     book.move_sheet("Operator_Ranking", offset=-(len(book.sheetnames) - 2))
 
@@ -852,12 +982,28 @@ def write_ranking_sheet(book, ranking, total_days, all_dates):
 # ==========================
 # EXTRACTION (any group of machines)
 # ==========================
-def extract_rows(file, machines, skip_sundays=SKIP_SUNDAYS):
+def scan_months(file, skip_sundays=SKIP_SUNDAYS):
+    """Quick look at the workbook: which months (YYYY-MM) have day-reports. Used by the website's month picker."""
+    wb = openpyxl.load_workbook(file, data_only=True)
+    months = set()
+    for sheet in wb.worksheets:
+        if sheet.max_row < 10:
+            continue
+        for b in find_blocks(sheet):
+            d = b["date"]
+            if d and not (skip_sundays and d.weekday() == 6):
+                months.add(month_of(d))
+    return sorted(months)
+
+
+def extract_rows(file, machines, skip_sundays=SKIP_SUNDAYS, months=None):
     """
     Reads every sheet / every day-block of the production workbook and returns one row per
     machine, shift, operator (and roller-size row).  `machines` = e.g. ["SG-1", ..., "CLG-2"].
+    `months` = optional list like ["2026-10", "2026-11"] to keep only those months.
+    Warnings (unreadable dates, the same date on two sheets) are returned in df.attrs["warnings"].
     """
-    all_data = []
+    all_data, warnings, seen = [], [], {}
     wb = openpyxl.load_workbook(file, data_only=True)
 
     for sheet_name in wb.sheetnames:
@@ -872,9 +1018,28 @@ def extract_rows(file, machines, skip_sundays=SKIP_SUNDAYS):
 
         for block in blocks:
             if block["date"] is None:
-                print(f"  ! {sheet_name} row {block['row']}: date could not be read - check the date cell")
+                msg = f"Sheet '{sheet_name}' row {block['row']}: the date could not be read - check that date cell."
+                warnings.append(msg)
+                print("  ! " + msg)
             if skip_sundays and block["date"] and block["date"].weekday() == 6:
                 continue
+            if block["date"] is not None:
+                first_sheet = seen.get(block["date"])
+                if first_sheet is None:
+                    seen[block["date"]] = sheet_name
+                elif first_sheet != sheet_name:
+                    msg = (f"{block['date']:%d-%b-%Y} appears on both '{first_sheet}' and '{sheet_name}' - "
+                           f"the copy on '{sheet_name}' was ignored so it is not counted twice.")
+                    warnings.append(msg)
+                    print("  ! " + msg)
+                    continue
+                else:
+                    msg = (f"{block['date']:%d-%b-%Y} appears twice on sheet '{sheet_name}' "
+                           f"(row {block['row']}) - both were read, please check the date cells.")
+                    if msg not in warnings:
+                        warnings.append(msg)
+                        print("  ! " + msg)
+
             row = block["header_row"] + 1
             while row <= block["end"]:
                 machine = normalise_machine(sheet.cell(row=row, column=block["machine_col"]).value, machines)
@@ -898,6 +1063,11 @@ def extract_rows(file, machines, skip_sundays=SKIP_SUNDAYS):
 
     df = pd.DataFrame(all_data)
     df["Date"] = pd.to_datetime(df["Date"], errors="coerce").dt.date
+    df["Month"] = df["Date"].map(month_of)
+    if months:
+        df = df[df["Month"].isin(list(months))]
+        if df.empty:
+            raise ValueError("No data found for the selected months")
 
     # tidy ordering: date -> machine (in your list order) -> Day before Night
     df["Machine"] = pd.Categorical(df["Machine"], categories=list(machines), ordered=True)
@@ -905,11 +1075,12 @@ def extract_rows(file, machines, skip_sundays=SKIP_SUNDAYS):
     df = df.sort_values(["Date", "Machine", "Shift", "Row_Type"], kind="stable").reset_index(drop=True)
     df["Machine"] = df["Machine"].astype(str)
     df["Shift"] = df["Shift"].astype(str)
+    df.attrs["warnings"] = warnings
     return df
 
 
 # ==========================
-# OPERATOR ANALYSIS (names, totals, date-wise, lookup, ranking, one sheet each)
+# OPERATOR ANALYSIS (names, totals, date-wise, monthly, lookup, ranking, one sheet each)
 # ==========================
 def analyse_operators(df, machines, aliases=None):
     """Works out clean operator names and all the summary tables. Does not write anything."""
@@ -921,8 +1092,10 @@ def analyse_operators(df, machines, aliases=None):
         Day_And_Night_Days=("Shifts_Present", lambda c: int((c == "Day + Night").sum())),
     ).reset_index()
     totals = totals.merge(days, on=["Operator", "Type"], how="left")
+    month_info = build_month_info(df["Date"].dropna().unique())
+    monthly = build_monthly(work, daily, month_info)
     return dict(totals=totals, roller_totals=roller_totals, name_map=name_map, mapping=mapping,
-                work=work, daily=daily)
+                work=work, daily=daily, month_info=month_info, monthly=monthly)
 
 
 def clean_name_for(analysis, raw_name):
@@ -941,20 +1114,29 @@ def write_analysis_sheets(writer, df, analysis, machines):
     """
     Adds the operator sheets to a workbook that already holds the caller's own data sheets:
     Operator_Totals, Operator_Roller_Summary (date-wise), Operator_Roller_Totals, Name_Mapping,
-    then Operator_Lookup (drop-down), Operator_Ranking and one sheet per operator.
+    Operator_Monthly, Months, then Operator_Lookup (drop-downs), Operator_Ranking (month picker)
+    and one sheet per operator.
     """
-    totals, daily = analysis["totals"], analysis["daily"]
-    work = analysis["work"]
+    totals, daily, monthly = analysis["totals"], analysis["daily"], analysis["monthly"]
+    month_info, work = analysis["month_info"], analysis["work"]
 
     totals.to_excel(writer, sheet_name="Operator_Totals", index=False)
     daily.to_excel(writer, sheet_name="Operator_Roller_Summary", index=False)             # date-wise, 1 row per date
     analysis["roller_totals"].to_excel(writer, sheet_name="Operator_Roller_Totals", index=False)  # all dates together
     analysis["name_map"].to_excel(writer, sheet_name="Name_Mapping", index=False)
+    monthly.rename(columns={"Attendance_Pct": "Attendance_%"}).to_excel(
+        writer, sheet_name="Operator_Monthly", index=False)
+    month_info.to_excel(writer, sheet_name="Months", index=False)
 
     book = writer.book
     for ws in book.worksheets:
         _tidy_sheet(ws)
         format_date_column(ws)
+    for r in range(2, book["Operator_Monthly"].max_row + 1):
+        book["Operator_Monthly"].cell(row=r, column=6).number_format = "0.0%"
+    for r in range(2, book["Months"].max_row + 1):
+        book["Months"].cell(row=r, column=3).number_format = "DD-MMM-YYYY"
+        book["Months"].cell(row=r, column=4).number_format = "DD-MMM-YYYY"
 
     # date-wise sheet: colour the rows
     ws = book["Operator_Roller_Summary"]
@@ -967,8 +1149,6 @@ def write_analysis_sheets(writer, df, analysis, machines):
                 _fill_row(ws, r, ws.max_column, fill=fill)
     _write_legend(ws, 1, ws.max_column + 2)
 
-    write_lookup_sheet(book, work, totals, machines)
-    all_dates = [d for d in df["Date"].dropna().unique()]
-    ranking, total_days = build_ranking_inputs(work, totals, all_dates)
-    write_ranking_sheet(book, ranking, total_days, all_dates)
-    write_operator_sheets(book, work, {w.title.lower() for w in book.worksheets}, machines)
+    write_lookup_sheet(book, work, totals, machines, month_info)
+    write_ranking_sheets(book, monthly, month_info)
+    write_operator_sheets(book, work, {w.title.lower() for w in book.worksheets}, machines, monthly)

@@ -4,7 +4,7 @@ from io import BytesIO
 
 import pandas as pd
 
-from extractor_core import (SKIP_SUNDAYS, analyse_operators, clean_name_for, extract_rows,
+from extractor_core import (SKIP_SUNDAYS, scan_months, analyse_operators, clean_name_for, extract_rows,
                             write_analysis_sheets)
 
 GRINDING_MACHINES = [
@@ -13,8 +13,10 @@ GRINDING_MACHINES = [
 ]
 
 
-def process_grinding_excel(file):
-    df = extract_rows(file, GRINDING_MACHINES, skip_sundays=SKIP_SUNDAYS)
+def process_grinding_excel(file, months=None):
+    """months = optional list such as ['2026-10', '2026-11'] to report only those months."""
+    df = extract_rows(file, GRINDING_MACHINES, skip_sundays=SKIP_SUNDAYS, months=months)
+    warnings = df.attrs.get("warnings", [])
     analysis = analyse_operators(df, GRINDING_MACHINES)
     df.insert(df.columns.get_loc("Operator") + 1, "Operator_Clean",
               df["Operator"].map(lambda n: clean_name_for(analysis, n)))
@@ -24,6 +26,7 @@ def process_grinding_excel(file):
         df.to_excel(writer, sheet_name="Grinding_Data", index=False)
         write_analysis_sheets(writer, df, analysis, GRINDING_MACHINES)
     output.seek(0)
+    output.warnings = warnings          # shown on the website (unreadable dates, duplicate dates)
     return output
 
 
