@@ -25,6 +25,8 @@ HD_ALIASES = {
     "promod kumar": "Promod Gaur",
     "pramod kumar": "Promod Gaur",
     "promod kkumar": "Promod Gaur",
+    "paramod": "Promod Gaur",
+    "pomod gaur": "Promod Gaur",
 }
 
 TARGET_MAP = {
