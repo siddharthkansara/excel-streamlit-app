@@ -26,6 +26,9 @@ HD_ALIASES = {
     "pramod kumar": "Promod Gaur",
     "promod kkumar": "Promod Gaur",
     "paramod": "Promod Gaur",
+    "dilip singh": "Dilip Kumar",      # same person
+    "dilip kumar": "Dilip Kumar",
+    "dilipkumar": "Dilip Kumar",
     "pomod gaur": "Promod Gaur",
 }
 
