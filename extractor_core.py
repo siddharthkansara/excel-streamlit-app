@@ -237,6 +237,14 @@ def _swapped_letters(a, b):
     return len(a) >= 5 and a != b and a[0] == b[0] and sorted(a) == sorted(b)
 
 
+def _missing_first_letter(a, b):
+    """One spelling is the other without its first letter (Nil Kansara / Anil Kansara)."""
+    if min(len(a), len(b)) < 5 or abs(len(a) - len(b)) != 1:
+        return False
+    short, long_ = (a, b) if len(a) < len(b) else (b, a)
+    return long_[1:] == short
+
+
 def _ratio(a, b):
     return SequenceMatcher(None, a, b).ratio()
 
@@ -289,7 +297,8 @@ def build_operator_map(names_with_counts, aliases=None):
     for i, a in enumerate(names):
         for b in names[i + 1:]:
             if toks[a] and toks[b] and (_same_person(toks[a], toks[b])
-                                        or _swapped_letters(raws[a], raws[b])):
+                                        or _swapped_letters(raws[a], raws[b])
+                                        or _missing_first_letter(raws[a], raws[b])):
                 union(a, b)
 
     def clusters():
