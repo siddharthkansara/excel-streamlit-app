@@ -18,6 +18,10 @@ HD_ALIASES = {
     "cp": "Chandra Prakash",
     "padam chadnd": "Padam Jain",     # same person, different spelling
     "padam chand": "Padam Jain",
+    "pramod": "Promod Gaur",           # same person, different spelling
+    "promod": "Promod Gaur",
+    "pramod gaur": "Promod Gaur",
+    "promod gaur": "Promod Gaur",
 }
 
 TARGET_MAP = {

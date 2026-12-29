@@ -31,6 +31,8 @@ def split_operators(op_value):
     if op_value is None:
         return ["NO NAME"]
     ops = [o.strip() for o in str(op_value).replace("+", ",").split(",") if o.strip()]
+    # "No wire" typed in the operator box is a machine note, not a person.
+    ops = ["NO NAME" if re.search(r"\bno\s*wire\b", o, re.I) else o for o in ops]
     return ops or ["NO NAME"]
 
 
