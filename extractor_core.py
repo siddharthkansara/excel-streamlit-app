@@ -851,23 +851,53 @@ def write_lookup_sheet(book, work, totals, machines, month_info):
 # ==========================
 # OPERATOR RANKING (live: pick a month, the table re-ranks itself)
 # ==========================
-def write_ranking_sheets(book, monthly, month_info):
+def write_ranking_sheets(book, monthly, month_info, extra=None, extra_weights=None):
+    """extra = optional DataFrame (Month, Operator, Rs100_Shifts, Rs100_Amount, Util_Sum, Util_Shifts,
+    Roller_Sizes) with more ranking factors (used by the heading machines).  extra_weights = its default weights."""
     from openpyxl.formatting.rule import FormulaRule
     from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+    from openpyxl.utils import get_column_letter as L
     from openpyxl.worksheet.datavalidation import DataValidation
 
+    has_x = extra is not None
+    ew = extra_weights or {}
     ops = sorted(monthly.loc[monthly["Type"] == "Single", "Operator"].unique(), key=str.lower)
     n = len(ops)
     last = n + 1                       # last row on Ranking_Calc
     W = "Operator_Ranking!"
-    wref = {"att": f"{W}$C$4", "multi": f"{W}$E$4", "dn": f"{W}$F$4", "roll": f"{W}$G$4", "wt": f"{W}$H$4"}
+
+    # ---------- ranking sheet layout ----------
+    heads = ["Overall_Rank", "Operator", "Days_Present", "Attendance_%", "Multi_Machine_Days", "Day_And_Night_Days",
+             "Total_Rollers", "Total_Weight", "Avg_Weight_Per_Day", "Avg_Rollers_Per_Day"]
+    if has_x:
+        heads += ["Rs100_Bonus_Shifts", "Rs100_Bonus_Amount", "Avg_Machine_Utilization_%", "Roller_Sizes_Run"]
+    score_col = len(heads) + 1
+    heads += ["Score", "Rank_Attendance", "Rank_Multi_Machine", "Rank_Day_And_Night", "Rank_Rollers", "Rank_Weight"]
+    if has_x:
+        heads += ["Rank_Rs100_Bonus", "Rank_Utilization", "Rank_Roller_Sizes"]
+    note_col = len(heads) + 1
+    heads.append("Note")
+    helper = L(note_col + 3)
+    NOTE = L(note_col)
+    SC = L(score_col)
+    wcols = {"att": "C", "multi": "E", "dn": "F", "roll": "G", "wt": "H"}
+    if has_x:
+        wcols.update({"rs": "L", "util": "M", "size": "N"})
+    wref = {k: f"{W}${c}$4" for k, c in wcols.items()}
 
     # ---------- calculation sheet ----------
     calc = book.create_sheet("Ranking_Calc")
     calc.append(["Operator", "Days_Present", "Multi_Machine_Days", "Day_And_Night_Days", "Total_Rollers",
                  "Total_Weight", "Attendance_%", "Score", "Sort_Key", "Overall_Rank", "Rank_Attendance",
                  "Rank_Multi_Machine", "Rank_Day_And_Night", "Rank_Rollers", "Rank_Weight"])
+    if has_x:
+        for col, h in zip(("T", "U", "V", "W", "X", "Y", "Z", "AA", "AB"),
+                          ("Rs100_Bonus_Shifts", "Rs100_Bonus_Amount", "Util_Sum", "Util_Shifts", "Avg_Utilization_%",
+                           "Roller_Sizes", "Rank_Rs100_Bonus", "Rank_Utilization", "Rank_Roller_Sizes")):
+            calc[f"{col}1"] = h
+    sel = f"{W}$B$3"
     cols = {"B": "D", "C": "H", "D": "I", "E": "J", "F": "K"}          # calc col -> Operator_Monthly col
+    xcols = {"T": "C", "U": "D", "V": "E", "W": "F", "Y": "G"}          # calc col -> Operator_Extra col
     for i, op in enumerate(ops, start=2):
         calc.cell(row=i, column=1, value=op)
         for cc, mc in cols.items():
@@ -875,14 +905,21 @@ def write_ranking_sheets(book, monthly, month_info):
                                 f"Operator_Monthly!$A:$A,$R$1)")
         calc[f"G{i}"] = f"=IFERROR(B{i}/$R$2,0)"
         terms = [("att", "B"), ("multi", "C"), ("dn", "D"), ("roll", "E"), ("wt", "F")]
+        if has_x:
+            for cc, mc in xcols.items():
+                calc[f"{cc}{i}"] = (f"=SUMIFS(Operator_Extra!${mc}:${mc},Operator_Extra!$B:$B,$A{i},"
+                                    f"Operator_Extra!$A:$A,{sel})")
+            calc[f"X{i}"] = f"=IFERROR(V{i}/W{i},0)"
+            terms += [("rs", "U"), ("util", "X"), ("size", "Y")]
         score = "+".join(f"IFERROR({wref[k]}*{c}{i}/MAX({c}$2:{c}${last}),0)" for k, c in terms)
-        calc[f"H{i}"] = (f"=IF(B{i}=0,0,IFERROR(100*({score})/SUM({wref['att']},{wref['multi']},"
-                         f"{wref['dn']},{wref['roll']},{wref['wt']}),0))")
+        calc[f"H{i}"] = (f"=IF(B{i}=0,0,IFERROR(100*({score})/SUM({','.join(wref.values())}),0))")
         calc[f"I{i}"] = f"=IF(B{i}=0,-1,H{i})"
         calc[f"J{i}"] = f"=RANK(I{i},$I$2:$I${last})+COUNTIF($I$2:I{i},I{i})-1"
         for rc, sc in zip("KLMNO", "BCDEF"):
             calc[f"{rc}{i}"] = f"=RANK({sc}{i},{sc}$2:{sc}${last})"
-    sel = f"{W}$B$3"
+        if has_x:
+            for rc, sc in (("Z", "U"), ("AA", "X"), ("AB", "Y")):
+                calc[f"{rc}{i}"] = f"=RANK({sc}{i},{sc}$2:{sc}${last})"
     params = [("Month filter", f'=IF({sel}="{ALL_MONTHS}","*",{sel})'),
               ("Working days", f"=INDEX(Months!$B:$B,MATCH({sel},Months!$A:$A,0))"),
               ("First date", f"=INDEX(Months!$C:$C,MATCH({sel},Months!$A:$A,0))"),
@@ -895,6 +932,16 @@ def write_ranking_sheets(book, monthly, month_info):
     calc["R3"].number_format = "DD-MMM-YYYY"
     calc["R4"].number_format = "DD-MMM-YYYY"
     _tidy_sheet(calc)
+
+    # ---------- extra data sheet ----------
+    if has_x:
+        xs = book.create_sheet("Operator_Extra")
+        xs.append(["Month", "Operator", "Rs100_Bonus_Shifts", "Rs100_Bonus_Amount", "Util_Sum", "Util_Shifts",
+                   "Roller_Sizes", "Avg_Utilization_%"])
+        for r, row in enumerate(extra[["Month", "Operator", "Rs100_Shifts", "Rs100_Amount", "Util_Sum",
+                                        "Util_Shifts", "Roller_Sizes"]].itertuples(index=False), start=2):
+            xs.append(list(row) + [f"=IFERROR(E{r}/F{r},0)"])
+        _tidy_sheet(xs)
 
     # ---------- the ranking sheet ----------
     ws = book.create_sheet("Operator_Ranking")
@@ -923,18 +970,17 @@ def write_ranking_sheets(book, monthly, month_info):
     ws["B4"] = "Score weights (edit yellow cells) ->"
     ws["B4"].alignment = Alignment(horizontal="right")
     ws["B4"].font = Font(bold=True)
-    weights = {"C": RANK_WEIGHTS["Attendance"], "E": RANK_WEIGHTS["Multi_Machine"],
-               "F": RANK_WEIGHTS["Day_And_Night"], "G": RANK_WEIGHTS["Rollers"], "H": RANK_WEIGHTS["Weight"]}
-    for col, val in weights.items():
+    defaults = {"att": RANK_WEIGHTS["Attendance"], "multi": RANK_WEIGHTS["Multi_Machine"],
+                "dn": RANK_WEIGHTS["Day_And_Night"], "roll": RANK_WEIGHTS["Rollers"], "wt": RANK_WEIGHTS["Weight"]}
+    if has_x:
+        defaults = {**defaults, **ew}
+    for key, col in wcols.items():
         c = ws[f"{col}4"]
-        c.value = val
+        c.value = defaults[key]
         c.font = Font(bold=True)
         c.fill = PatternFill("solid", start_color="FFFF99", end_color="FFFF99")
         c.alignment = Alignment(horizontal="center")
 
-    heads = ["Overall_Rank", "Operator", "Days_Present", "Attendance_%", "Multi_Machine_Days", "Day_And_Night_Days",
-             "Total_Rollers", "Total_Weight", "Avg_Weight_Per_Day", "Avg_Rollers_Per_Day", "Score",
-             "Rank_Attendance", "Rank_Multi_Machine", "Rank_Day_And_Night", "Rank_Rollers", "Rank_Weight", "Note"]
     for i, h in enumerate(heads, start=1):
         c = ws.cell(row=6, column=i, value=h)
         c.font = Font(bold=True)
@@ -942,41 +988,62 @@ def write_ranking_sheets(book, monthly, month_info):
         c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
     ws.row_dimensions[6].height = 36
 
-    pick = {"C": "B", "D": "G", "E": "C", "F": "D", "G": "E", "H": "F", "K": "H",
-            "L": "K", "M": "L", "N": "M", "O": "N", "P": "O"}              # ranking col -> Ranking_Calc col
+    pick = {"C": "B", "D": "G", "E": "C", "F": "D", "G": "E", "H": "F", SC: "H"}      # ranking col -> Ranking_Calc col
+    rank_start = score_col + 1
+    for k, cc in enumerate("KLMNO"):
+        pick[L(rank_start + k)] = cc
+    if has_x:
+        pick.update({"K": "T", "L": "U", "M": "X", "N": "Y"})
+        for k, cc in enumerate(("Z", "AA", "AB")):
+            pick[L(rank_start + 5 + k)] = cc
+    centre = [c for c in [L(i) for i in range(1, note_col)] if c != "B"]
     for k in range(1, n + 1):
         r = first_row + k - 1
-        ws[f"V{r}"] = (f'=IF(ROWS($A${first_row}:$A{r})<=Ranking_Calc!$R$6,'
-                       f'MATCH(ROWS($A${first_row}:$A{r}),Ranking_Calc!$J$2:$J${last},0),"")')
-        ws[f"A{r}"] = f'=IF($V{r}="","",ROWS($A${first_row}:$A{r}))'
-        ws[f"B{r}"] = f'=IF($V{r}="","",INDEX(Ranking_Calc!$A$2:$A${last},$V{r}))'
+        ws[f"{helper}{r}"] = (f'=IF(ROWS($A${first_row}:$A{r})<=Ranking_Calc!$R$6,'
+                              f'MATCH(ROWS($A${first_row}:$A{r}),Ranking_Calc!$J$2:$J${last},0),"")')
+        ws[f"A{r}"] = f'=IF(${helper}{r}="","",ROWS($A${first_row}:$A{r}))'
+        ws[f"B{r}"] = f'=IF(${helper}{r}="","",INDEX(Ranking_Calc!$A$2:$A${last},${helper}{r}))'
         for col, cc in pick.items():
-            ws[f"{col}{r}"] = f'=IF($V{r}="","",INDEX(Ranking_Calc!${cc}$2:${cc}${last},$V{r}))'
-        ws[f"I{r}"] = f'=IF($V{r}="","",IFERROR(H{r}/C{r},0))'
-        ws[f"J{r}"] = f'=IF($V{r}="","",IFERROR(G{r}/C{r},0))'
-        ws[f"Q{r}"] = (f'=IF($V{r}="","",IF(C{r}<MIN({MIN_DAYS_FOR_RELIABLE_RANK},ROUNDUP(0.25*Ranking_Calc!$R$2,0)),'
-                       f'"Only "&C{r}&" day(s) of data - rank not reliable",""))')
+            ws[f"{col}{r}"] = f'=IF(${helper}{r}="","",INDEX(Ranking_Calc!${cc}$2:${cc}${last},${helper}{r}))'
+        ws[f"I{r}"] = f'=IF(${helper}{r}="","",IFERROR(H{r}/C{r},0))'
+        ws[f"J{r}"] = f'=IF(${helper}{r}="","",IFERROR(G{r}/C{r},0))'
+        ws[f"{NOTE}{r}"] = (f'=IF(${helper}{r}="","",IF(C{r}<MIN({MIN_DAYS_FOR_RELIABLE_RANK},ROUNDUP(0.25*Ranking_Calc!$R$2,0)),'
+                            f'"Only "&C{r}&" day(s) of data - rank not reliable",""))')
         ws[f"D{r}"].number_format = "0.0%"
         for col in "GHIJ":
             ws[f"{col}{r}"].number_format = "#,##0"
-        ws[f"K{r}"].number_format = "0.0"
+        if has_x:
+            ws[f"L{r}"].number_format = "#,##0"
+            ws[f"M{r}"].number_format = "0.0"
+        ws[f"{SC}{r}"].number_format = "0.0"
         ws[f"A{r}"].font = Font(bold=True)
         ws[f"B{r}"].font = Font(bold=True)
-        for col in "ACDEFGHIJKLMNOP":
+        for col in centre:
             ws[f"{col}{r}"].alignment = Alignment(horizontal="center")
     last_row = first_row + n - 1
 
     for limit, color in ((1, "FFD966"), (2, "D9D9D9"), (3, "F4B183")):
-        ws.conditional_formatting.add(f"A{first_row}:Q{last_row}", FormulaRule(
+        ws.conditional_formatting.add(f"A{first_row}:{NOTE}{last_row}", FormulaRule(
             formula=[f"AND(ISNUMBER($A{first_row}),$A{first_row}={limit})"],
             fill=PatternFill("solid", start_color=color, end_color=color)))
 
-    ws.cell(row=last_row + 2, column=1,
-            value="Score = weighted average of each measure divided by the best operator's value (best = 100%). "
-                  "Attendance_% = days present / working days in the selected period.").font = Font(italic=True)
-    for col, w in zip("ABCDEFGHIJKLMNOPQ", [11, 22, 13, 13, 17, 18, 14, 14, 18, 18, 9, 16, 19, 19, 14, 13, 48]):
-        ws.column_dimensions[col].width = w
-    ws.column_dimensions["V"].hidden = True
+    text = ("Score = weighted average of each measure divided by the best operator's value (best = 100%). "
+            "Attendance_% = days present / working days in the selected period.")
+    if has_x:
+        text += (" Rs100_Bonus_Amount = Rs 100 for every machine-shift above the Rs 100 target (shared shifts split). "
+                 "Avg_Machine_Utilization_% = average output / shift capacity over the shifts run. "
+                 "Roller_Sizes_Run = number of different roller sizes ground.")
+    ws.cell(row=last_row + 2, column=1, value=text).font = Font(italic=True)
+    widths = [11, 22, 13, 13, 17, 18, 14, 14, 18, 18]
+    if has_x:
+        widths += [16, 16, 18, 14]
+    widths += [9, 16, 19, 19, 14, 13]
+    if has_x:
+        widths += [16, 16, 16]
+    widths += [48]
+    for i, w in enumerate(widths, start=1):
+        ws.column_dimensions[L(i)].width = w
+    ws.column_dimensions[helper].hidden = True
     ws.freeze_panes = ws.cell(row=first_row, column=3)
     book.move_sheet("Operator_Ranking", offset=-(len(book.sheetnames) - 2))
 
@@ -1152,5 +1219,5 @@ def write_analysis_sheets(writer, df, analysis, machines):
     _write_legend(ws, 1, ws.max_column + 2)
 
     write_lookup_sheet(book, work, totals, machines, month_info)
-    write_ranking_sheets(book, monthly, month_info)
+    write_ranking_sheets(book, monthly, month_info, analysis.get("extra"), analysis.get("extra_weights"))
     write_operator_sheets(book, work, {w.title.lower() for w in book.worksheets}, machines, monthly)
